@@ -1,0 +1,331 @@
+diff --git i/crates/runtime-desktop/src/elements/layout.rs w/crates/runtime-desktop/src/elements/layout.rs
+index ce82c6e1..bf6bcc35 100644
+--- i/crates/runtime-desktop/src/elements/layout.rs
++++ w/crates/runtime-desktop/src/elements/layout.rs
+@@ -84,6 +84,11 @@ pub static NODE: Hook = hook!("layout request", request_layout);
+ pub static SVG: Hook = hook!("svg layout", lay_out_svg);
+ 
+ thread_local! {
++   static RAIL_WINDOW: Cell<usize> = const { Cell::new(0) };
++   /// Byte offset of `Window`'s inline `TaffyLayoutEngine`, learned during a
++   /// `Div`'s layout so cached leaves laid out directly by `List` can inspect
++   /// their live enclosing `Window`'s ID stack.
++   static ENGINE_OFFSET: Cell<Option<usize>> = const { Cell::new(None) };
+    /// The window the outermost `Div` on this thread is being laid out in, 0
+    /// between layouts.
+    static WINDOW: Cell<usize> = const { Cell::new(0) };
+@@ -123,7 +128,7 @@ unsafe fn request_layout(call: Call) -> usize {
+    // SAFETY: the style the engine is handed, `&mut Style`, and the number of
+    // children.
+    guard("styling a layout node", || unsafe {
+-      style_node(call.x[style], call.int(style + 2, 2));
++      style_node(call.x[0], call.x[style], call.int(style + 2, 2));
+    });
+    // SAFETY: the caller's call.
+    unsafe { NODE.pass(&call) }
+@@ -231,7 +236,28 @@ fn leaf(
+ /// # Safety
+ /// `style` is the full `Style` being handed to the layout engine with `count`
+ /// children.
+-unsafe fn style_node(style: usize, count: usize) {
++unsafe fn style_node(engine: usize, style: usize, count: usize) {
++   let rail_window = RAIL_WINDOW.get();
++   if rail_window != 0
++      && ENGINE_OFFSET.get().is_none()
++      && let Some(offset) = engine.checked_sub(rail_window)
++      && offset < 65_536
++   {
++      ENGINE_OFFSET.set(Some(offset));
++   }
++   let active_window = if rail_window != 0 {
++      rail_window
++   } else if super::named_servers::active()
++      && let Some(offset) = ENGINE_OFFSET.get()
++   {
++      engine.checked_sub(offset).unwrap_or(0)
++   } else {
++      0
++   };
++   if count == 0 && style != 0 && active_window != 0 {
++      // SAFETY: the request's live Style and the live Window owning `engine`.
++      unsafe { super::named_servers::cached(active_window, style as *mut u8, rail_window != 0) };
++   }
+    let window = WINDOW.try_with(Cell::get).unwrap_or(0);
+    // SAFETY: the window this thread lays out, 0 for none.
+    let Some((sheet, found, stack)) =
+@@ -253,11 +279,18 @@ unsafe fn style_node(style: usize, count: usize) {
+ /// `call` is Discord's, of a `Div`'s layout.
+ unsafe fn lay_out_div(call: Call) -> usize {
+    let mut leave = Leave::default();
++   // Only borrow the Window during this Div's layout. A cached leaf may
++   // request space without ever laying out the Div that it contains.
++   let outer = super::named_servers::active().then(|| RAIL_WINDOW.replace(call.x[0]));
+    // SAFETY: the caller's call.
+    guard("styling a container", || leave = unsafe { enter(&call) });
+    let _leave = leave;
+    // SAFETY: the caller's call.
+-   unsafe { DIV.pass(&call) }
++   let result = unsafe { DIV.pass(&call) };
++   if let Some(window) = outer {
++      RAIL_WINDOW.set(window);
++   }
++   result
+ }
+ 
+ /// What a `Div`'s layout undoes as it ends: its frame, and the count of added
+@@ -302,7 +335,8 @@ unsafe fn enter(call: &Call) -> Leave {
+    let lensing = super::lensing();
+    let room = crate::rail_row::placement();
+    let marking = crate::edits::clicking();
+-   if adding() || !(inspecting || styling || marking || lensing || room.is_some()) {
++   let named = super::named_servers::active();
++   if adding() || !(inspecting || styling || marking || lensing || room.is_some() || named) {
+       return leave;
+    }
+    let [window, _, env, ..] = call.x;
+@@ -332,6 +366,10 @@ unsafe fn enter(call: &Call) -> Leave {
+       // SAFETY: the live Div after the rules wrote it, before child layout.
+       unsafe { lay_out_row(window, div, edge, px) };
+    }
++   if named && !div.is_null() {
++      // SAFETY: the caller's live window and Div, before child layout.
++      unsafe { super::named_servers::layout(window, div) };
++   }
+    if lit {
+       // SAFETY: the live `Div` being laid out, after the rules wrote it.
+       unsafe { paint_over(div) };
+@@ -814,6 +852,16 @@ unsafe fn hover_box(found: &Found, interactivity: *mut u8, props: &[Prop]) -> Op
+    }
+ }
+ 
++/// Gives an existing interactive Div a hover fill without changing its ID.
++pub(super) unsafe fn row_hover(interactivity: *mut u8, color: phoenix_themes::Color) {
++   if let Some(found) = FOUND.get()
++      // SAFETY: the caller supplies the live row's Interactivity.
++      && let Some(hover) = unsafe { hover_box(found, interactivity, &[Prop::Background(color)]) }
++   {
++      hover.style.solid_background(color_to_hsla(color, None));
++   }
++}
++
+ /// Where a style keeps what a rule sets of a box: its edges, gap, sizes,
+ /// position and display, a refinement's or a full `Style`'s, which has no
+ /// border or corners a rule sets.
+diff --git i/crates/runtime-desktop/src/elements/mod.rs w/crates/runtime-desktop/src/elements/mod.rs
+index 0cf1d738..0b3bbdda 100644
+--- i/crates/runtime-desktop/src/elements/mod.rs
++++ w/crates/runtime-desktop/src/elements/mod.rs
+@@ -87,6 +87,7 @@ macro_rules! hook {
+ 
+ pub mod gradient;
+ mod layout;
++pub(crate) mod named_servers;
+ #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+ pub mod lens;
+ #[cfg(x86_desktop)]
+@@ -503,12 +504,12 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
+    [
+       (
+          &layout::DIV,
+-         sheet.is_some_and(lays_out) || inspecting() || crate::edits::clicking() || lens || row,
++         sheet.is_some_and(lays_out) || inspecting() || crate::edits::clicking() || lens || row || named_servers::wanted(),
+       ),
+       // The request also reads the rem size, which painted `px` follow.
+       (
+          &layout::NODE,
+-         ending(Target::Node)
++         ending(Target::Node) || named_servers::wanted()
+             || sheet.is_some_and(|sheet| paints_px(sheet) || (row && lays_out(sheet))),
+       ),
+       (&layout::SVG, ending(Target::Svg)),
+@@ -546,6 +547,7 @@ fn sync(sheet: Option<&Sheet>) {
+          Err(err) => log::warn!("element rules: {} did not come out: {err}", hook.what),
+       }
+    }
++   named_servers::installed(named_servers::wanted());
+    PADS.store(padding(), Ordering::Release);
+    if !changed.is_empty() {
+       log::info!("element rules: hooks {}", changed.join(", "));
+@@ -572,6 +574,7 @@ fn off(why: String) {
+    *off = Some(why);
+    drop(off);
+    PADS.store(false, Ordering::Release);
++   named_servers::installed(false);
+    let _ = IN_EFFECT.try_with(RefCell::take);
+    crate::mana_theme::request_apply();
+ }
+@@ -698,6 +701,7 @@ struct Flushed {
+    paints:     (bool, bool, bool, bool, bool),
+    /// Whether they went in for the body's padding.
+    padding:    bool,
++   named:      bool,
+ }
+ 
+ impl Flushed {
+@@ -759,7 +763,9 @@ impl Flushed {
+       );
+       let paints_changed = std::mem::replace(&mut self.paints, paints) != paints;
+       let padding = padding();
+-      let padded = std::mem::replace(&mut self.padding, padding) != padding;
++      let named = named_servers::wanted();
++      let changed = std::mem::replace(&mut self.named, named) != named;
++      let padded = std::mem::replace(&mut self.padding, padding) != padding || changed;
+       let lit = LIT_CHANGED.swap(false, Ordering::AcqRel) || padded;
+       if same {
+          if recording != self.recording || paints_changed || padded {
+diff --git i/crates/runtime-desktop/src/elements/path.rs w/crates/runtime-desktop/src/elements/path.rs
+index 895afd7e..1c13dd99 100644
+--- i/crates/runtime-desktop/src/elements/path.rs
++++ w/crates/runtime-desktop/src/elements/path.rs
+@@ -112,6 +112,15 @@ impl<'a> Stack<'a> {
+       (fits && (1..=LONGEST).contains(&len)).then(|| unsafe { slice::from_raw_parts(ptr, len) })
+    }
+ 
++   /// The numeric part of a named integer ID. Its name follows the number.
++   pub fn number(&self, index: usize) -> Option<u64> {
++      let entry = self.bytes.get(index * self.entry..(index + 1) * self.entry)?;
++      if !self.names.variants.contains(&(entry[0], 16)) {
++         return None;
++      }
++      Some(u64::from_ne_bytes(entry.get(8..16)?.try_into().ok()?))
++   }
++
+    /// Every aligned word of the entries, for a number an ID carries.
+    #[cfg(any(x86_desktop, all(target_os = "macos", target_arch = "aarch64")))]
+    pub fn words(&self) -> impl Iterator<Item = u64> + 'a {
+diff --git i/crates/runtime-desktop/src/folder_column.rs w/crates/runtime-desktop/src/folder_column.rs
+index 269d7a88..06978b14 100644
+--- i/crates/runtime-desktop/src/folder_column.rs
++++ w/crates/runtime-desktop/src/folder_column.rs
+@@ -451,13 +451,14 @@ pub fn ready_for_row() -> bool {
+ }
+ 
+ fn width() -> f32 {
+-   f32::from_bits(SHOWN.load(Ordering::Acquire))
++   f32::from_bits(SHOWN.load(Ordering::Acquire)) + crate::elements::named_servers::extra_width()
+ }
+ 
+ /// Whether the column takes the open folders: a plugin holds the tweak, and
+ /// the rail is no row, which shows their servers itself.
+ fn held() -> bool {
+    HELD.load(Ordering::Acquire) && !crate::rail_row::active()
++      && !crate::elements::named_servers::active()
+ }
+ 
+ /// What each entry of `rail` is, inside its render.
+diff --git i/crates/runtime-desktop/src/folder_toggle.rs w/crates/runtime-desktop/src/folder_toggle.rs
+index 66ba1ced..1cc592aa 100644
+--- i/crates/runtime-desktop/src/folder_toggle.rs
++++ w/crates/runtime-desktop/src/folder_toggle.rs
+@@ -202,6 +202,12 @@ unsafe fn home_press(
+ /// Opens and closes folders for the held acts, from the list's render with
+ /// its live `Rail` and `Context<Rail>`, before Discord's render reads them.
+ pub fn apply(rail: *mut u8, cx: *mut c_void) {
++   if crate::elements::named_servers::active() && !rail.is_null()
++      && let Some(toggle) = TOGGLE.get()
++   {
++      // SAFETY: the same live Rail read below for folder selection.
++      crate::elements::named_servers::select(unsafe { selected(rail, toggle.selected) });
++   }
+    let home = HOME.swap(false, Ordering::AcqRel);
+    if ACTS.load(Ordering::Acquire) == 0 || rail.is_null() || cx.is_null() {
+       SEEN.set(None);
+diff --git i/crates/runtime-desktop/src/holds.rs w/crates/runtime-desktop/src/holds.rs
+index 4688b52f..3eba0b6a 100644
+--- i/crates/runtime-desktop/src/holds.rs
++++ w/crates/runtime-desktop/src/holds.rs
+@@ -57,6 +57,7 @@ pub enum Hold {
+    FolderColumn,
+    /// The server list across the window.
+    HorizontalServers(RowLook),
++   NamedServers(std::sync::Arc<crate::elements::named_servers::Rows>),
+    ExpandRoles,
+    StayAfterForward,
+    NoDeleteConfirm,
+@@ -100,6 +101,7 @@ impl Hold {
+          Self::StreamQuality => "stream quality",
+          Self::CollapsedChannels => "channel sidebar",
+          Self::FolderColumn => "server folder column",
++         Self::NamedServers(_) => "named server rows",
+          Self::HorizontalServers(_) => "horizontal server list",
+          Self::ExpandRoles => "profile roles",
+          Self::StayAfterForward => "forwarding",
+@@ -187,6 +189,7 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::CollapsedChannels => sidebar::collapse(true),
+       Hold::FolderColumn => crate::folder_column::ready(),
+       Hold::HorizontalServers(_) => crate::rail_row::ready(),
++      Hold::NamedServers(_) => crate::elements::named_servers::ready(),
+       Hold::ExpandRoles => roles::acquire(),
+       Hold::StayAfterForward => forward::acquire(),
+       Hold::NoDeleteConfirm => crate::delete_confirm::ready(),
+@@ -301,6 +304,7 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          Hold::AvatarViewer
+          | Hold::FavoriteMedia
+          | Hold::FolderColumn
++         | Hold::NamedServers(_)
+          | Hold::HorizontalServers(_)
+          | Hold::NoMessageFade
+          | Hold::RoleColors(_)
+@@ -358,6 +362,12 @@ fn apply(held: &[Held]) {
+       if let Hold::IdleTimeout(minutes) = entry.hold { Some(minutes) } else { None }
+    }));
+    avatar_viewer::unlock(held.iter().any(|entry| entry.hold == Hold::AvatarViewer));
++   let named = held.iter().rev().find_map(|entry| match &entry.hold {
++      Hold::NamedServers(rows) => Some(rows.clone()),
++      _ => None,
++   });
++   let horizontal = held.iter().any(|entry| matches!(entry.hold, Hold::HorizontalServers(_)));
++   crate::elements::named_servers::enable(if horizontal { None } else { named });
+    crate::folder_column::enable(held.iter().any(|entry| entry.hold == Hold::FolderColumn));
+    crate::rail_row::enable(held.iter().rev().find_map(|entry| {
+       if let Hold::HorizontalServers(look) = entry.hold {
+diff --git i/crates/runtime-desktop/src/lib.rs w/crates/runtime-desktop/src/lib.rs
+index 2d69297f..2c555b00 100644
+--- i/crates/runtime-desktop/src/lib.rs
++++ w/crates/runtime-desktop/src/lib.rs
+@@ -1426,6 +1426,13 @@ impl Platform for Desktop {
+       }
+    }
+ 
++   fn named_servers(&self, plugin: &str, data: &str) -> Result<Holding, UiRefusal> {
++      let rows = elements::named_servers::Rows::parse(data).ok_or(UiRefusal::Failed)?;
++      holds::take(plugin, Hold::NamedServers(std::sync::Arc::new(rows)))
++         .map(Holding::Tweak)
++         .ok_or(UiRefusal::NotFoundInThisBuild)
++   }
++
+    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
+       tweak.check_desktop(self.host())?;
+ 
+diff --git i/crates/runtime/src/platform.rs w/crates/runtime/src/platform.rs
+index 88a51872..fb13e6d9 100644
+--- i/crates/runtime/src/platform.rs
++++ w/crates/runtime/src/platform.rs
+@@ -1676,6 +1676,11 @@ pub trait Platform: Sync {
+       asked.iter().map(|(_, english)| english.clone()).collect()
+    }
+ 
++   /// Named vertical server rows, installed as one immutable snapshot.
++   fn named_servers(&self, _plugin: &str, _data: &str) -> Result<Holding, UiRefusal> {
++      Err(UiRefusal::NotOnThisPlatform)
++   }
++
+    /// Holds `tweak` for plugin `plugin`.
+    fn take(&self, _plugin: &str, _tweak: Tweak) -> Result<Holding, UiRefusal> {
+       Err(UiRefusal::NotOnThisPlatform)
+diff --git i/crates/runtime/src/wasm/imports.rs w/crates/runtime/src/wasm/imports.rs
+index e5505ca0..ff5a7f21 100644
+--- i/crates/runtime/src/wasm/imports.rs
++++ w/crates/runtime/src/wasm/imports.rs
+@@ -2786,6 +2786,11 @@ impl Drop for Held {
+ 
+ impl tweaks::Host for Guest {
+    fn take(&mut self, tweak: String) -> Result<Resource<Held>, ui::UiError> {
++      if let Some(data) = tweak.strip_prefix("named-servers:") {
++         let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
++         let holding = platform.named_servers(&self.plugin.name, data).map_err(refusal)?;
++         return self.held(holding);
++      }
+       let holding = self.hold(&settings::Hold::Tweak(tweak))?;
+       self.held(holding)
+    }

@@ -1,0 +1,28 @@
+[package]
+name = "display-servers-as-channels"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+prost = "0.14"
+sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird.git", rev = "836e0fd0b1f9fcd0f60eaea05a55f3182291bada" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(sunbird_dev)'] }
+
+[workspace]
+members = ["pack"]
+resolver = "3"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
